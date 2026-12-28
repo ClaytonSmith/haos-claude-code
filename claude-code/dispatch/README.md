@@ -39,6 +39,7 @@ system prompt, model, tools and turn limit on the server.
 | `logentry` | Haiku 4.5 | none | 1 | free text → food and exercise sections in one reply |
 | `morning-brief` | Sonnet 5 | WebSearch, WebFetch | 12 | the display's morning brief |
 | `vud-news` | Sonnet 5 | WebSearch, WebFetch | 14 | the display's news section: four tiers of headlines with summaries, plus the brief |
+| `vud-ai` | Sonnet 5.6 | WebSearch, WebFetch | 24 | the display's AI page: the state of AI, the last days' news, and a running list of landmarks in science, capability and security with how far each claim has been checked |
 | `local-events` | Haiku 4.5 | WebSearch, WebFetch | 12 | local events for the interests feed |
 | `interest-news` | Haiku 4.5 | WebSearch, WebFetch | 12 | news for a batch of interests |
 | `zigbee-responder` | Sonnet 5 | none | 1 | first look at a dead Zigbee bridge: decides whether a restart is the cure |
