@@ -7,8 +7,25 @@ Lets house services hand work to a Claude Code session over HTTP.
     {"profile": "nutrition", "input": "chicken burrito bowl with guac"}
 
 It runs in the `claude-code` add-on because the `claude` binary and its
-credentials live there. It uses the subscription login in `$CLAUDE_CONFIG_DIR`;
-no API key is involved.
+credentials live there. No API key is involved.
+
+## Credentials
+
+- Dispatches use the long-lived token in `~/.config/haos/claude.env` when there
+  is one, and the interactive sign-in in `$CLAUDE_CONFIG_DIR` when there is not.
+  Run `claude setup-token`, then `claude-token set` to store the result. It is
+  read on each call, so no restart is needed.
+- Do not export that token to the whole container (`/app_config/.env`): it
+  would also replace the sign-in for Remote Control, which needs more than the
+  token grants.
+- The interactive sign-in has a fixed end date (`claude auth status --json`,
+  `loginExpiresAt`) and only Clayton can renew it. Remote sessions and
+  scheduled tasks on this box depend on it whether or not there is a token.
+- The daemon watches both. Every five minutes it reads the end date, and once a
+  day it proves each credential with a small call unless a dispatch already
+  has. The result goes to `/share/health/claude-login.json`, and house-watch
+  notifies in the payload's own words: five days before the sign-in ends, when
+  either credential is refused, and daily until it is fixed.
 
 ## Profiles
 

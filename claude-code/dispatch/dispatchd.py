@@ -22,10 +22,15 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("DISPATCH_PORT", "8097"))
 CRED_FILE = os.path.expanduser("~/.config/haos/dispatch.env")
+# A `claude setup-token` token for unattended runs, written by `claude-token`.
+# It is given to the children started here and to nothing else: exported to the
+# whole container it would also replace the sign-in that Remote Control needs.
+CLAUDE_TOKEN_FILE = os.path.expanduser("~/.config/haos/claude.env")
 
 # `claude -p` is a cold process every time: it rebuilds ~11-18k tokens of tool
 # schemas and system prompt on each run and never reads from cache (measured
@@ -466,7 +471,20 @@ def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def child_env():
+def claude_token():
+    """The token for unattended runs, or None. Read each time, so a new one
+    takes effect without a restart."""
+    try:
+        with open(CLAUDE_TOKEN_FILE) as f:
+            for line in f:
+                if line.startswith("CLAUDE_CODE_OAUTH_TOKEN="):
+                    return line.split("=", 1)[1].strip() or None
+    except OSError:
+        pass
+    return None
+
+
+def child_env(use_token=True):
     """A clean environment for the child `claude`.
 
     The session variables below mark this process as an agent session already in
@@ -485,7 +503,144 @@ def child_env():
         "CLAUDE_CODE_WORKER_EPOCH",
     ):
         env.pop(var, None)
+    if not use_token:
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    elif claude_token():
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = claude_token()
     return env
+
+
+# ---- Is Claude signed in? ---------------------------------------------------
+# Two credentials can lapse separately: the interactive sign-in (Remote Control,
+# scheduled tasks, sessions) and the token above (dispatches). Without a token,
+# dispatches use the sign-in too. The verdict goes to /share/health, where
+# house-watch reads it and tells Clayton.
+LOGIN_HEARTBEAT = os.environ.get("LOGIN_HEARTBEAT", "/share/health/claude-login.json")
+LOGIN_TICK = 300               # seconds between looks; reading the expiry is free
+LOGIN_PROBE_EVERY = 24 * 3600  # a real call per credential, when nothing else proved it
+LOGIN_WARN_DAYS = 5
+_AUTH_ERROR = re.compile(
+    r"failed to authenticate|auth login|not logged in|please run /login|"
+    r"invalid (?:bearer|api key|authentication)|oauth token|authentication_error", re.I)
+_login = {"signin": {"error": None, "proved": 0.0},
+          "token": {"error": None, "proved": 0.0}}
+
+
+def note_login(which, error):
+    """Record what a real call showed. A failure that is not about the login
+    (a usage limit, an API error) says nothing either way and is ignored."""
+    entry = _login[which]
+    if error is None:
+        entry.update(error=None, proved=time.time())
+    elif _AUTH_ERROR.search(error):
+        entry["error"] = error[:200]
+
+
+def _probe_login(which):
+    """One small real call. A lapsed login fails in a second and costs nothing."""
+    try:
+        proc = subprocess.run(
+            ["claude", "-p", "Reply with just: ok", "--output-format", "json",
+             "--no-session-persistence", "--max-turns", "1", "--model", "haiku",
+             "--system-prompt", "Reply with just: ok", "--setting-sources", "",
+             "--strict-mcp-config", "--disallowed-tools",
+             "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Task"],
+            capture_output=True, text=True, env=child_env(which == "token"),
+            cwd="/tmp", timeout=120, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        log(f"login probe ({which}) did not run: {err}")
+        return
+    try:
+        envelope = json.loads(proc.stdout)
+    except ValueError:
+        envelope = {}
+    if proc.returncode == 0 and not envelope.get("is_error"):
+        note_login(which, None)
+        return
+    why = proc.stderr.strip() or str(envelope.get("result") or proc.stdout)
+    log(f"login probe ({which}) failed: {why[:200]}")
+    note_login(which, why)
+
+
+def _signin_expiry():
+    """When the interactive sign-in ends, as a timestamp, or None if unknown."""
+    try:
+        proc = subprocess.run(["claude", "auth", "status", "--json"],
+                              capture_output=True, text=True, timeout=60,
+                              env=child_env(False), stdin=subprocess.DEVNULL)
+        when = json.loads(proc.stdout).get("loginExpiresAt")
+        return datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp()
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return None
+
+
+_SIGN_IN = ("Open Claude Code in the Home Assistant sidebar, press Ctrl-b then c "
+            "for a shell, and run: claude auth login")
+_NEW_TOKEN = ("Open Claude Code in the Home Assistant sidebar, press Ctrl-b then c "
+              "for a shell, run: claude setup-token, then: claude-token set")
+
+
+def login_report(expires, has_token, warned=False, now=None):
+    """The heartbeat payload. `alert` is what house-watch says, word for word."""
+    now = now or time.time()
+    signin, token = _login["signin"]["error"], _login["token"]["error"]
+    if expires and expires <= now:
+        signin = signin or "the sign-in reached its end date"
+    left = (expires - now) / 86400 if expires else None
+    # The warning starts in the daytime; the end date can fall at 3 a.m.
+    soon = (not signin and left is not None and left < LOGIN_WARN_DAYS
+            and (warned or 9 <= time.localtime(now).tm_hour < 21))
+    day = time.strftime("%A %B %-d", time.localtime(expires)) if expires else "an unknown date"
+
+    detail = signin or (f"signed in until {day}" if expires else "signed in")
+    checks = [{"name": "Claude sign-in", "ok": not signin and not soon,
+               "critical": True, "detail": detail}]
+    if has_token:
+        checks.append({"name": "token for unattended jobs", "ok": not token,
+                       "critical": True, "detail": token or "accepted"})
+    alert = None
+    if signin:
+        lost = "Remote sessions and scheduled tasks are down"
+        lost += "." if has_token and not token else (
+            ", and so are the board's news, the interests scans and the Zigbee responder.")
+        alert = {"title": "Claude is signed out",
+                 "message": f"{lost} {_SIGN_IN}. Then restart the Claude Code add-on."}
+    elif has_token and token:
+        alert = {"title": "Claude's token for house jobs was refused",
+                 "message": "The board's news, the interests scans and the Zigbee "
+                            f"responder are down. {_NEW_TOKEN}."}
+    elif soon:
+        alert = {"title": f"Claude will be signed out on {day}",
+                 "message": f"Nothing is broken yet. {_SIGN_IN}."}
+    if alert:
+        alert["repeat_hours"] = 24
+    return {"ok": all(c["ok"] for c in checks), "service": "claude-login",
+            "checks": checks, "alert": alert}, soon
+
+
+def _login_look(warned):
+    has_token = bool(claude_token())
+    for which in ("signin", "token") if has_token else ("signin",):
+        entry = _login[which]
+        if entry["error"] or time.time() - entry["proved"] > LOGIN_PROBE_EVERY:
+            _probe_login(which)
+    report, soon = login_report(_signin_expiry(), has_token, warned)
+    tmp = LOGIN_HEARTBEAT + ".tmp"
+    os.makedirs(os.path.dirname(LOGIN_HEARTBEAT), exist_ok=True)
+    with open(tmp, "w") as f:
+        json.dump(report, f)
+    os.replace(tmp, LOGIN_HEARTBEAT)
+    return soon
+
+
+def login_loop():
+    warned = False
+    while True:
+        try:
+            warned = _login_look(warned)
+        except Exception as err:  # the watcher must outlive any one bad look
+            log(f"login check failed: {err!r}")
+        time.sleep(LOGIN_TICK)
 
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.S)
@@ -579,6 +734,7 @@ def run_profile(name, user_input):
         cmd += ["--disallowed-tools", "Bash,Read,Write,Edit,Glob,Grep,WebSearch,"
                 "WebFetch,Task,TodoWrite,NotebookEdit"]
 
+    credential = "token" if claude_token() else "signin"
     started = time.time()
     with _slots:
         waited = time.time() - started
@@ -604,6 +760,7 @@ def run_profile(name, user_input):
             except (ValueError, AttributeError):
                 why = proc.stdout.strip()
         log(f"{name}: exit {proc.returncode}: {why[:300]}")
+        note_login(credential, why)
         return {"ok": False, "error": f"claude exited {proc.returncode}",
                 "detail": why[:500], "stderr": proc.stderr[-2000:]}
 
@@ -616,6 +773,7 @@ def run_profile(name, user_input):
     if envelope.get("is_error"):
         return {"ok": False, "error": envelope.get("result", "claude reported an error")}
 
+    note_login(credential, None)
     text = envelope.get("result", "")
     out = {
         "ok": True,
@@ -788,6 +946,7 @@ def main():
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     log(f"house-dispatch listening on :{PORT}, profiles={sorted(PROFILES)}")
     log(f"token in {CRED_FILE} (chmod 600)")
+    threading.Thread(target=login_loop, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
