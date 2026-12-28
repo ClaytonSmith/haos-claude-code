@@ -376,6 +376,9 @@ standing: how far the claim has been checked, by whom.
   confirmed it.
 - "partial": a real advance that does not settle the whole problem.
 - "disputed": named experts have found a fault or contest the claim.
+The basis must agree with the standing. If you write there that named experts
+found an error, a gap or a mismatch, the standing is "disputed", whatever a
+proof assistant accepted.
 When sources disagree or you cannot tell, use the weaker standing. A company's
 own announcement is never confirmation. A newsletter or an aggregator alone is
 not enough for "confirmed" or "machine-checked". Other news has standing null.
